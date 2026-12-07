@@ -2063,11 +2063,16 @@ def apply_oauth2_clients(config: dict, secrets: dict) -> None:
                     f"Could not configure scopes for OAuth2 client {client_id!r}: "
                     f"{(result.stderr or result.stdout or '').strip()[:500]}"
                 )
-            if scope_group != "idm_all_persons":
-                kanidm_cli(
-                    "system", "oauth2", "delete-scope-map", client_id,
-                    "idm_all_persons", "--name", "idm_admin",
-                )
+            # Only the configured group may sign in: drop maps left by an
+            # earlier scope_group (or Kanidm's idm_all_persons default).
+            for stale in oauth2_scope_map_groups(client_id):
+                if stale != scope_group:
+                    kanidm_cli(
+                        "system", "oauth2", "delete-scope-map", client_id,
+                        stale, "--name", "idm_admin",
+                    )
+        if to_bool(client.get("require_mfa")):
+            ensure_group_requires_mfa(scope_group, label=name)
         if to_bool(client.get("prefer_short_username", True)):
             kanidm_cli(
                 "system", "oauth2", "prefer-short-username", client_id,
@@ -2102,6 +2107,91 @@ def apply_oauth2_clients(config: dict, secrets: dict) -> None:
         apply_oauth2_client_image(config, client)
         print(f"  OIDC client ready: {client_id} → {landing}")
     remove_stale_oauth2_clients({str(item.get("client_id") or "").strip() for item in clients if isinstance(item, dict)})
+
+
+def _json_attrs(result: subprocess.CompletedProcess[str]) -> dict:
+    """attrs of the entry a ``kanidm -o json ... get`` printed, or {}."""
+    for line in reversed((result.stdout or "").strip().splitlines()):
+        try:
+            data = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(data, dict) and isinstance(data.get("attrs"), dict):
+            return data["attrs"]
+    return {}
+
+
+def _entry_name(value: str) -> str:
+    """'tailnet-users@idm.example.com: {...}' or 'alice@idm.example.com' → the bare name."""
+    return value.split(":", 1)[0].split("@", 1)[0].strip()
+
+
+def oauth2_scope_map_groups(client_id: str) -> list[str]:
+    shown = kanidm_cli("-o", "json", "system", "oauth2", "get", client_id, "--name", "idm_admin")
+    return [_entry_name(str(item)) for item in _json_attrs(shown).get("oauth2_rs_scope_map") or []]
+
+
+# Kanidm's credential-type-minimum values, weakest first.
+CREDENTIAL_TYPES = ("any", "mfa", "passkey", "attested_passkey")
+MFA_PENDING_PREFIX = "MFA pending for"
+
+
+def _requires_mfa(attrs: dict) -> bool:
+    values = [str(item) for item in attrs.get("credential_type_minimum") or []]
+    return any(value in CREDENTIAL_TYPES[1:] for value in values)
+
+
+def person_has_mfa(username: str) -> bool | None:
+    """True with a passkey or password + TOTP, False with a password alone,
+    None before the person has set any credential (enrollment then has to
+    meet the group's minimum)."""
+    attrs = _json_attrs(kanidm_cli("-o", "json", "person", "get", username, "--name", "idm_admin"))
+    if attrs.get("passkeys") or attrs.get("attested_passkeys"):
+        return True
+    if not attrs.get("primary_credential"):
+        return None
+    status = cli_output(credential_status(username))
+    lines = [line.strip() for line in status.splitlines()]
+    if "totp:" not in lines:
+        return False
+    after = lines[lines.index("totp:") + 1:]
+    return bool(after) and after[0].startswith("*")
+
+
+def ensure_group_requires_mfa(group: str, *, label: str) -> None:
+    """Require a passkey or password + TOTP for the members of ``group``.
+
+    Kanidm applies the strictest minimum of all of a person's groups, and a
+    minimum above someone's credential blocks every sign-in they make, so the
+    minimum is only raised once every member already meets it. Otherwise the
+    people still missing a second factor are listed and nothing changes.
+    """
+    attrs = _json_attrs(kanidm_cli("-o", "json", "group", "get", group, "--name", "idm_admin"))
+    if _requires_mfa(attrs) or _requires_mfa(
+        _json_attrs(kanidm_cli("-o", "json", "group", "get", "idm_all_persons", "--name", "idm_admin"))
+    ):
+        print(f"  {label}: sign-in requires a passkey or password + TOTP.")
+        return
+    members = sorted({_entry_name(str(item)) for key in ("member", "dynmember") for item in attrs.get(key) or []})
+    lacking = [member for member in members if person_has_mfa(member) is False]
+    if lacking:
+        print(
+            f"{MFA_PENDING_PREFIX} {label}: {', '.join(lacking)} "
+            "(add a passkey or TOTP in the account settings; until then a password is enough).",
+            file=sys.stderr,
+        )
+        return
+    enabled = kanidm_cli("group", "account-policy", "enable", group, "--name", "idm_admin")
+    raised = kanidm_cli(
+        "group", "account-policy", "credential-type-minimum", group, "mfa", "--name", "idm_admin"
+    )
+    if cli_ok(enabled, "already") and cli_ok(raised):
+        print(f"  {label}: now requires a passkey or password + TOTP for {group!r}.")
+    else:
+        print(
+            f"Warning: could not require MFA for {group!r}: {cli_output(raised).strip()[:300]}",
+            file=sys.stderr,
+        )
 
 
 STALE_OAUTH2_CLIENT_IDS = ("stalwart", ADMIN_UI_CLIENT_ID)

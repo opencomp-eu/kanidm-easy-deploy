@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import base64
 import struct
 import subprocess
@@ -1341,3 +1342,114 @@ def test_admin_ui_secret_gaps_reports_missing_values():
         "ADMIN_UI_COOKIE_SECRET",
         "ADMIN_UI_OIDC_SECRET",
     ]
+
+
+def _cli_result(stdout: str = "", returncode: int = 0) -> subprocess.CompletedProcess:
+    return subprocess.CompletedProcess(args=(), returncode=returncode, stdout=stdout, stderr="")
+
+
+def _entry(**attrs) -> str:
+    return json.dumps({"attrs": attrs}) + "\n"
+
+
+def _mfa_cli(monkeypatch, groups: dict, people: dict, statuses: dict) -> list[tuple[str, ...]]:
+    from scripts import apply as apply_module
+
+    calls: list[tuple[str, ...]] = []
+
+    def fake_cli(*args: str, **kwargs):
+        calls.append(args)
+        if args[:4] == ("-o", "json", "group", "get"):
+            return _cli_result(_entry(**groups.get(args[4], {})))
+        if args[:4] == ("-o", "json", "person", "get"):
+            return _cli_result(_entry(**people.get(args[4], {})))
+        if args[:3] == ("person", "credential", "status"):
+            return _cli_result(statuses.get(args[3], ""))
+        return _cli_result()
+
+    monkeypatch.setattr(apply_module, "kanidm_cli", fake_cli)
+    return calls
+
+
+def test_mfa_already_required_by_kanidm_default_changes_nothing(monkeypatch, capsys):
+    from scripts.apply import ensure_group_requires_mfa
+
+    calls = _mfa_cli(
+        monkeypatch,
+        {"tailnet-users": {"member": ["alice@idm.example.com"]}, "idm_all_persons": {"credential_type_minimum": ["mfa"]}},
+        {},
+        {},
+    )
+    ensure_group_requires_mfa("tailnet-users", label="Tailnet")
+    assert not any("account-policy" in call for call in calls)
+    assert "requires a passkey" in capsys.readouterr().out
+
+
+def test_mfa_waits_for_people_with_only_a_password(monkeypatch, capsys):
+    from scripts.apply import MFA_PENDING_PREFIX, ensure_group_requires_mfa
+
+    calls = _mfa_cli(
+        monkeypatch,
+        {"tailnet-users": {"member": ["alice@idm.example.com", "bob@idm.example.com", "carol@idm.example.com"]}},
+        {
+            "alice": {"passkeys": ["Laptop"]},
+            "bob": {"primary_credential": ["primary"]},
+            "carol": {"primary_credential": ["primary"]},
+        },
+        {
+            "bob": "password: set\ntotp:\nbackup_code: disabled\n",
+            "carol": "password: set\ntotp:\n * Aegis\nbackup_code: disabled\n",
+        },
+    )
+    ensure_group_requires_mfa("tailnet-users", label="Tailnet")
+    assert not any("credential-type-minimum" in call for call in calls)
+    assert f"{MFA_PENDING_PREFIX} Tailnet: bob " in capsys.readouterr().err
+
+
+def test_mfa_is_required_once_every_member_has_it(monkeypatch):
+    from scripts.apply import ensure_group_requires_mfa
+
+    calls = _mfa_cli(
+        monkeypatch,
+        {"tailnet-users": {"member": ["alice@idm.example.com", "dave@idm.example.com"]}},
+        {"alice": {"passkeys": ["Laptop"]}, "dave": {}},
+        {},
+    )
+    ensure_group_requires_mfa("tailnet-users", label="Tailnet")
+    assert ("group", "account-policy", "enable", "tailnet-users", "--name", "idm_admin") in calls
+    assert (
+        "group", "account-policy", "credential-type-minimum", "tailnet-users", "mfa", "--name", "idm_admin"
+    ) in calls
+
+
+def test_scope_maps_from_an_earlier_group_are_removed(monkeypatch, tmp_path):
+    from scripts import apply as apply_module
+
+    monkeypatch.setattr(apply_module, "SECRETS_PATH", tmp_path / "secrets.yaml")
+    monkeypatch.setattr(apply_module, "write_consumer_secret", lambda *a, **k: None)
+    monkeypatch.setattr(apply_module, "apply_oauth2_client_image", lambda *a, **k: None)
+    monkeypatch.setattr(apply_module, "remove_stale_oauth2_clients", lambda *a, **k: None)
+    monkeypatch.setattr(apply_module, "apply_oauth2_claim_maps", lambda *a, **k: None)
+    monkeypatch.setattr(apply_module, "ensure_group_requires_mfa", lambda *a, **k: None)
+    client = {
+        "client_id": "headscale",
+        "public": True,
+        "landing_url": "https://vpn.example.com/",
+        "scope_group": "idm_all_persons",
+    }
+    monkeypatch.setattr(apply_module, "oidc_clients", lambda config: [client])
+    calls: list[tuple[str, ...]] = []
+
+    def fake_cli(*args: str, **kwargs):
+        calls.append(args)
+        if args[:5] == ("-o", "json", "system", "oauth2", "get"):
+            return _cli_result(_entry(oauth2_rs_scope_map=[
+                'tailnet-users@idm.example.com: {"openid"}',
+                'idm_all_persons@idm.example.com: {"openid"}',
+            ]))
+        return _cli_result("ok")
+
+    monkeypatch.setattr(apply_module, "kanidm_cli", fake_cli)
+    apply_module.apply_oauth2_clients({"kanidm": {"domain": "idm.example.com"}}, {})
+    deleted = [call[4] for call in calls if call[:3] == ("system", "oauth2", "delete-scope-map")]
+    assert deleted == ["tailnet-users"]
