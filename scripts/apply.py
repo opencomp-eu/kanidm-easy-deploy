@@ -10,12 +10,14 @@ import os
 import re
 import secrets
 import shutil
+import struct
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
@@ -311,19 +313,124 @@ def _png_embedded_in_ico(content: bytes) -> bytes | None:
     return png[: end + 8]
 
 
+def _png_chunk(tag: bytes, data: bytes) -> bytes:
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+
+def _encode_png(width: int, height: int, rgba: bytes) -> bytes:
+    """Encode tightly packed RGBA pixels as a PNG Kanidm will accept."""
+    rows = bytearray()
+    stride = width * 4
+    for y in range(height):
+        rows.append(0)
+        rows.extend(rgba[y * stride : (y + 1) * stride])
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", zlib.compress(bytes(rows))) + _png_chunk(b"IEND", b"")
+
+
+def _ico_entries(content: bytes) -> list[tuple[int, int, bytes]]:
+    """Images declared by an ICO directory: (width, height, payload)."""
+    if len(content) < 6 or content[:4] != b"\x00\x00\x01\x00":
+        return []
+    count = struct.unpack_from("<H", content, 4)[0]
+    entries: list[tuple[int, int, bytes]] = []
+    for index in range(count):
+        start = 6 + 16 * index
+        if start + 16 > len(content):
+            break
+        width_b, height_b, _colors, _reserved, _planes, _bpp, size, offset = struct.unpack_from("<BBBBHHII", content, start)
+        width = 256 if width_b == 0 else width_b
+        height = 256 if height_b == 0 else height_b
+        if size <= 0 or offset < 0 or offset + size > len(content):
+            continue
+        if width > 1024 or height > 1024:
+            continue
+        entries.append((width, height, content[offset : offset + size]))
+    return entries
+
+
+def _png_from_dib(width: int, height: int, blob: bytes) -> bytes | None:
+    """Convert one uncompressed ICO bitmap (24- or 32-bit) into a PNG."""
+    if len(blob) < 40 or blob.startswith(b"\x89PNG"):
+        return None
+    header_size = struct.unpack_from("<I", blob, 0)[0]
+    if header_size < 40 or header_size > len(blob):
+        return None
+    bit_count = struct.unpack_from("<H", blob, 14)[0]
+    compression = struct.unpack_from("<I", blob, 16)[0]
+    if compression != 0 or bit_count not in (24, 32):
+        return None
+    pixels = blob[header_size:]
+    stride = ((width * bit_count + 31) // 32) * 4
+    xor_size = stride * height
+    if len(pixels) < xor_size:
+        return None
+    rgba = bytearray(width * height * 4)
+    opaque = False
+    for y in range(height):
+        src = pixels[(height - 1 - y) * stride : (height - y) * stride]
+        for x in range(width):
+            if bit_count == 32:
+                blue, green, red, alpha = src[x * 4 : x * 4 + 4]
+                opaque = opaque or alpha != 0
+            else:
+                blue, green, red = src[x * 3 : x * 3 + 3]
+                alpha = 255
+                opaque = True
+            dest = (y * width + x) * 4
+            rgba[dest : dest + 4] = bytes((red, green, blue, alpha))
+    if bit_count == 32 and not opaque:
+        for offset in range(3, len(rgba), 4):
+            rgba[offset] = 255
+    return _encode_png(width, height, bytes(rgba))
+
+
+def _png_from_ico(content: bytes) -> bytes | None:
+    """The best Kanidm-compatible PNG inside an ICO.
+
+    Nextcloud's theming favicon is an ICO of BMP images served from a URL
+    that does not end in ``.ico``. Kanidm rejects that file.
+    """
+    pngs = [(width * height, blob) for width, height, blob in _ico_entries(content) if blob.startswith(b"\x89PNG")]
+    if pngs:
+        pngs.sort(reverse=True)
+        return pngs[0][1]
+    converted: list[tuple[int, bytes]] = []
+    for width, height, blob in _ico_entries(content):
+        png = _png_from_dib(width, height, blob)
+        if png is not None:
+            converted.append((width * height, png))
+    if converted:
+        converted.sort(reverse=True)
+        return converted[0][1]
+    return _png_embedded_in_ico(content)
+
+
+def _sniff_image_extension(content: bytes) -> str | None:
+    """Image type from the bytes. The URL path is not a reliable hint."""
+    if content.startswith(b"\x00\x00\x01\x00"):
+        return "ico"
+    if content.startswith((b"<svg", b"<?xml")) or b"<svg" in content[:256]:
+        return "svg"
+    if content.startswith(b"\x89PNG"):
+        return "png"
+    if content.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if content.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if len(content) >= 12 and content.startswith(b"RIFF") and content[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
 def _guess_extension(url: str, content: bytes) -> str:
+    sniffed = _sniff_image_extension(content)
+    if sniffed:
+        return sniffed
     path = urllib.parse.urlparse(url).path.lower()
     for ext in ("svg", "png", "jpg", "jpeg", "gif", "webp", "ico"):
         if path.endswith(f".{ext}"):
             return "jpg" if ext == "jpeg" else ext
-    if content.startswith(b"<svg") or b"<svg" in content[:256]:
-        return "svg"
-    if content.startswith(b"\x89PNG"):
-        return "png"
-    if content.startswith((b"\xff\xd8\xff", b"GIF87a", b"GIF89a")):
-        return "jpg" if content.startswith(b"\xff\xd8\xff") else "gif"
-    if content.startswith(b"RIFF") and content[8:12] == b"WEBP":
-        return "webp"
     return "png"
 
 
@@ -338,9 +445,9 @@ def resolve_image_source(source: str, *, cache_name: str) -> Path:
         _download_url(value, temp)
         content = temp.read_bytes()
         ext = _guess_extension(value, content)
-        # Kanidm does not accept ICO. Many favicon.ico files embed a PNG.
+        # Kanidm does not accept ICO. Keep an embedded PNG, or convert a BMP icon.
         if ext == "ico":
-            png = _png_embedded_in_ico(content)
+            png = _png_from_ico(content)
             temp.unlink(missing_ok=True)
             if png is None:
                 raise ValueError(f"ICO favicons are not supported by Kanidm: {value}")
@@ -568,7 +675,14 @@ def apply_oauth2_client_image(config: dict, client: dict) -> None:
             file=sys.stderr,
         )
         return
-    set_kanidm_oauth2_image(client_id, image_path)
+    try:
+        set_kanidm_oauth2_image(client_id, image_path)
+    except RuntimeError as exc:
+        print(
+            f"Warning: could not set OAuth2 image for {client_id!r}: {exc}",
+            file=sys.stderr,
+        )
+        return
     if image_path in BUNDLED_OAUTH2_ICONS.values():
         print(f"  OAuth2 icon set: {client_id} (bundled; favicon unavailable)")
     else:

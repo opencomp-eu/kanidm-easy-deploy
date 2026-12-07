@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import struct
 import subprocess
 from pathlib import Path
 import pytest
@@ -16,6 +17,7 @@ from scripts.apply import (
     admin_ui_enabled,
     admin_ui_external_url,
     apply_oauth2_claim_maps,
+    apply_oauth2_client_image,
     apply_portal_branding,
     branding_disabled,
     build_client_toml,
@@ -894,6 +896,56 @@ def test_resolve_oauth2_client_image_honours_explicit_path(tmp_path: Path, monke
     }
     resolved = resolve_oauth2_client_image(config, client)
     assert resolved == icon.resolve()
+
+
+def _dib_ico(width: int, height: int, pixel: bytes) -> bytes:
+    """One uncompressed 32-bit bitmap inside an ICO, bottom-up BGRA."""
+    assert len(pixel) == 4
+    header = struct.pack("<IIIHHIIIIII", 40, width, height * 2, 1, 32, 0, width * height * 4, 0, 0, 0, 0)
+    pixels = b"".join(pixel for _ in range(width * height))
+    mask_stride = ((width + 31) // 32) * 4
+    mask = b"\x00" * (mask_stride * height)
+    blob = header + pixels + mask
+    directory = struct.pack("<BBBBHHII", width, height, 0, 0, 1, 32, len(blob), 22)
+    return struct.pack("<HHH", 0, 1, 1) + directory + blob
+
+
+def test_resolve_image_source_converts_extensionless_bmp_ico(tmp_path: Path, monkeypatch):
+    """Nextcloud serves a BMP favicon from /apps/theming/favicon, with no .ico suffix."""
+    from scripts import apply as apply_module
+
+    branding_dir = tmp_path / "branding"
+    branding_dir.mkdir()
+    monkeypatch.setattr(apply_module, "BRANDING_DIR", branding_dir)
+    ico = _dib_ico(1, 1, b"\x10\x20\x30\xff")
+
+    def fake_download(url: str, dest: Path, *, max_bytes: int = 0) -> None:
+        dest.write_bytes(ico)
+
+    monkeypatch.setattr(apply_module, "_download_url", fake_download)
+    resolved = resolve_image_source(
+        "https://cloud.example.com/apps/theming/favicon?v=1",
+        cache_name="nextcloud-favicon",
+    )
+    body = resolved.read_bytes()
+    assert resolved.suffix == ".png"
+    assert body.startswith(b"\x89PNG\r\n\x1a\n")
+    assert struct.unpack(">II", body[16:24]) == (1, 1)
+
+
+def test_apply_oauth2_client_image_warns_when_kanidm_rejects_it(tmp_path: Path, monkeypatch, capsys):
+    from scripts import apply as apply_module
+
+    icon = tmp_path / "nextcloud.png"
+    icon.write_bytes(b"\x89PNG\r\n\x1a\n")
+    monkeypatch.setattr(apply_module, "resolve_oauth2_client_image", lambda config, client: icon)
+
+    def reject(client_id: str, image_path: Path) -> None:
+        raise RuntimeError("InvalidRequestState")
+
+    monkeypatch.setattr(apply_module, "set_kanidm_oauth2_image", reject)
+    apply_oauth2_client_image(_base_config(), {"client_id": "nextcloud", "landing_url": "https://cloud.example.com"})
+    assert "could not set OAuth2 image for 'nextcloud'" in capsys.readouterr().err
 
 
 def test_resolve_image_source_extracts_png_from_ico(tmp_path: Path, monkeypatch):
