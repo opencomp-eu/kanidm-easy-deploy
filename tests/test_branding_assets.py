@@ -154,8 +154,9 @@ def test_oauth2_client_without_icon_falls_back_to_logo(state, monkeypatch):
     admin = {"client_id": "kanidm_admin_ui", "landing_url": "https://admin.test.example/"}
     assert apply_module.resolve_oauth2_client_image(config, admin) == logo
     # Bundled per-app icons still win over the organisation logo.
-    matrix = {"client_id": "matrix", "landing_url": "https://matrix.test.example/"}
-    assert apply_module.resolve_oauth2_client_image(config, matrix).name == "matrix.svg"
+    for client_id in ("matrix", "nextcloud", "headscale"):
+        client = {"client_id": client_id, "landing_url": f"https://{client_id}.test.example/"}
+        assert apply_module.resolve_oauth2_client_image(config, client).name == f"{client_id}.svg"
 
 
 def test_ui_icons_are_not_ferris():

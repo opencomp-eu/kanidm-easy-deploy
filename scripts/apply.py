@@ -52,7 +52,9 @@ APP_ICONS_DIR = PROJECT_ROOT / "assets" / "branding" / "apps"
 # Used when a client's landing page has no Kanidm-compatible favicon.
 BUNDLED_OAUTH2_ICONS = {
     "kanidm_admin_ui": DEFAULT_LOGO_PATH,
+    "headscale": APP_ICONS_DIR / "headscale.svg",
     "matrix": APP_ICONS_DIR / "matrix.svg",
+    "nextcloud": APP_ICONS_DIR / "nextcloud.svg",
     "opencloud": APP_ICONS_DIR / "opencloud.svg",
     "stalwart-webui": APP_ICONS_DIR / "webmail.svg",
 }
