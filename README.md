@@ -93,18 +93,29 @@ Kanidm OIDC issuers are **per client**. OpenCloud uses `/oauth2/openid/opencloud
 
 ### Branding
 
-Kanidm ships with a Ferris-the-crab logo by default. This kit replaces it with a bundled professional logo and lets you customise branding in `deploy.yaml`:
+Kanidm ships with Ferris the crab in every image it serves. This kit replaces all of them with your organisation's logo (or a bundled shield logo if you don't set one):
 
 ```yaml
 branding:
   display_name: Acme Organisation
   logo: branding/acme.svg          # local path or https URL
   oauth2_icons: true               # fetch each app's favicon (default)
+  replace_kanidm_images: true      # lay the logo over Kanidm's crab images (default)
 ```
 
+The logo is used for:
+
+- the portal image on the sign-in page (Kanidm's domain image);
+- the header and fallback logos, the signed-out page mascot, the browser favicon, and the touch/PWA icons;
+- any OAuth2 application that has no icon of its own, both on Kanidm's Applications page and for the Admin UI.
+
+How it works: `apply.sh` renders the replacements into `.kanidm-easy-deploy/branding/kanidm-img/` and bind-mounts each one over `/hpkg/img/<name>` via a generated `.kanidm-easy-deploy/compose.branding.yml`. SVG logos are used as-is in SVG slots; raster logos are wrapped in an SVG. The PNG icons (favicon, touch icons) are rasterised with resvg. Non-square logos are centred on a square, transparent canvas, so an SVG or a square PNG gives the best result. Kanidm's admin navigation icons (people, groups, service accounts) get neutral glyphs from `assets/branding/ui-icons/` instead of the logo.
+
 - Omit `logo` to keep the bundled default.
-- Set `logo: false` to leave the portal image unchanged.
-- OAuth2 application icons are fetched from each client's `landing_url` by default, including PNG data embedded in an `.ico`. If that fetch fails, OpenCloud, Matrix, Webmail, and the Admin UI use bundled icons. Override per client with `oidc.clients[].image`, or disable with `oauth2_icons: false`. Re-run `bash apply.sh` after changing icons.
+- Set `logo: false` to leave Kanidm's own images unchanged (crab included).
+- Set `replace_kanidm_images: false` to set only the sign-in portal image and leave the static images alone.
+- Changing the logo takes effect on the next `bash apply.sh`. A running container picks up the new files without a restart; browsers cache them for up to 5 minutes.
+- OAuth2 application icons are fetched from each client's `landing_url` by default, including PNG data embedded in an `.ico`. If that fetch fails, OpenCloud, Matrix, and Webmail use bundled icons, and every other client (including the Admin UI) uses the organisation logo. Override per client with `oidc.clients[].image`, or disable with `oauth2_icons: false`. Re-run `bash apply.sh` after changing icons.
 - The sign-in and consent pages use `assets/branding/background.jpg` behind a blurred overlay. Their text sits on a translucent card that follows the light or dark theme, and the Begin button is full width. Replace that image (or edit `assets/branding/override.css`) and recreate the `kanidm` container to pick up changes.
 
 Portal **logo** images must be PNG, JPG, GIF, SVG, or WebP and under 256 KB (Kanidm's limit). The login **background** is served as a static file and is not subject to that cap. Portal branding uses Kanidm's `admin` account (not `idm_admin`); `apply.sh` recovers and stores `ADMIN_PASSWORD` in secrets automatically.

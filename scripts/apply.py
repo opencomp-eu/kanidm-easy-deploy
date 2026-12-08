@@ -32,6 +32,8 @@ from backup_config import load_backup_settings  # noqa: E402
 from backup_plan import load_plan  # noqa: E402
 from backup_schedule import reconcile as reconcile_backup_timer  # noqa: E402
 
+from scripts import branding_assets  # noqa: E402
+
 COMPOSE_DIR = PROJECT_ROOT / "compose"
 COMPOSE_PROJECT_NAME = "kanidm-easy-deploy"
 STATE_DIR = PROJECT_ROOT / ".kanidm-easy-deploy"
@@ -55,6 +57,10 @@ BUNDLED_OAUTH2_ICONS = {
     "stalwart-webui": APP_ICONS_DIR / "webmail.svg",
 }
 BRANDING_DIR = STATE_DIR / "branding"
+# Logo-derived replacements for Kanidm's bundled Ferris images (see branding_assets).
+KANIDM_IMAGES_DIR = BRANDING_DIR / "kanidm-img"
+BRANDING_COMPOSE_PATH = STATE_DIR / "compose.branding.yml"
+UI_ICONS_DIR = PROJECT_ROOT / "assets" / "branding" / "ui-icons"
 MAX_BRANDING_IMAGE_BYTES = 256 * 1024
 SUPPORTED_BRANDING_IMAGE_TYPES = frozenset({"png", "jpg", "jpeg", "gif", "svg", "webp"})
 KANIDM_CLIENT_CONFIG_BASENAME = "kanidm-client-config"
@@ -552,6 +558,60 @@ def fetch_landing_favicon(landing_url: str, *, cache_name: str) -> Path | None:
     return None
 
 
+_portal_logo_cache: dict[str, Path] = {}
+
+
+def branding_settings(config: dict) -> dict | None:
+    """The branding mapping, or None when branding is switched off entirely."""
+    branding = config.get("branding")
+    if branding is False:
+        return None
+    if branding is None:
+        return {}
+    if not isinstance(branding, dict):
+        raise ValueError("branding must be a mapping when set")
+    return branding
+
+
+def portal_logo_path(config: dict) -> Path | None:
+    """The organisation logo: branding.logo, else the bundled default.
+
+    None when branding or the logo is switched off. URL logos are downloaded
+    once per run.
+    """
+    branding = branding_settings(config)
+    if branding is None:
+        return None
+    if "logo" in branding and branding_disabled(branding.get("logo")):
+        return None
+    source = str(branding.get("logo") or "").strip()
+    if not source:
+        validate_image_file(DEFAULT_LOGO_PATH)
+        return DEFAULT_LOGO_PATH
+    if source not in _portal_logo_cache:
+        _portal_logo_cache[source] = resolve_image_source(source, cache_name="portal-logo")
+    return _portal_logo_cache[source]
+
+
+def replace_kanidm_images_enabled(config: dict) -> bool:
+    branding = branding_settings(config)
+    if branding is None:
+        return False
+    return not branding_disabled(branding.get("replace_kanidm_images", True))
+
+
+def render_kanidm_image_overrides(config: dict) -> None:
+    """Render logo-based replacements for Kanidm's Ferris images, or clear them."""
+    logo = portal_logo_path(config) if replace_kanidm_images_enabled(config) else None
+    if logo is None:
+        branding_assets.clear_kanidm_images(KANIDM_IMAGES_DIR)
+        BRANDING_COMPOSE_PATH.unlink(missing_ok=True)
+        return
+    names = branding_assets.render_kanidm_images(logo, KANIDM_IMAGES_DIR, UI_ICONS_DIR)
+    BRANDING_COMPOSE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    BRANDING_COMPOSE_PATH.write_text(branding_assets.compose_override(KANIDM_IMAGES_DIR, names))
+
+
 def resolve_oauth2_client_image(config: dict, client: dict) -> Path | None:
     image_setting = client.get("image")
     client_id = str(client.get("client_id") or "client").strip() or "client"
@@ -572,9 +632,13 @@ def resolve_oauth2_client_image(config: dict, client: dict) -> Path | None:
     if fetched:
         return fetched
     if oauth2_icons_enabled(config):
+        if client_id == ADMIN_UI_CLIENT_ID:
+            return portal_logo_path(config) or DEFAULT_LOGO_PATH
         bundled = BUNDLED_OAUTH2_ICONS.get(client_id)
         if bundled and bundled.is_file():
             return bundled
+        # No favicon and no bundled icon: show the organisation logo, not Ferris.
+        return portal_logo_path(config)
     return None
 
 
@@ -620,11 +684,9 @@ def set_kanidm_oauth2_image(client_id: str, image_path: Path) -> None:
 
 
 def apply_portal_branding(config: dict) -> None:
-    branding = config.get("branding") or {}
-    if branding is False:
+    branding = branding_settings(config)
+    if branding is None:
         return
-    if not isinstance(branding, dict):
-        raise ValueError("branding must be a mapping when set")
 
     display_name = str(branding.get("display_name") or "").strip()
     if not display_name:
@@ -643,15 +705,9 @@ def apply_portal_branding(config: dict) -> None:
             f"{cli_output(named).strip()[:500]}"
         )
 
-    if branding_disabled(branding.get("logo", None)) and "logo" in branding:
+    logo_path = portal_logo_path(config)
+    if logo_path is None:
         return
-
-    logo_source = branding.get("logo")
-    if logo_source:
-        logo_path = resolve_image_source(str(logo_source), cache_name="portal-logo")
-    else:
-        logo_path = DEFAULT_LOGO_PATH
-        validate_image_file(logo_path)
     set_kanidm_domain_image(logo_path)
     print(f"  Portal branding: {display_name}")
 
@@ -671,7 +727,7 @@ def apply_oauth2_client_image(config: dict, client: dict) -> None:
     if not image_path:
         print(
             f"Warning: no icon for OAuth2 client {client_id!r}; "
-            "the Applications page will keep Kanidm's default image.",
+            "the Applications page will show the generic application icon.",
             file=sys.stderr,
         )
         return
@@ -685,6 +741,8 @@ def apply_oauth2_client_image(config: dict, client: dict) -> None:
         return
     if image_path in BUNDLED_OAUTH2_ICONS.values():
         print(f"  OAuth2 icon set: {client_id} (bundled; favicon unavailable)")
+    elif image_path == portal_logo_path(config):
+        print(f"  OAuth2 icon set: {client_id} (organisation logo; favicon unavailable)")
     else:
         print(f"  OAuth2 icon set: {client_id}")
 
@@ -842,6 +900,8 @@ def compose_file_paths(config: dict) -> list[Path]:
     else:
         files.append(COMPOSE_DIR / "caddy.yml")
     files.extend(COMPOSE_DIR / name for name in admin_files)
+    if BRANDING_COMPOSE_PATH.is_file():
+        files.append(BRANDING_COMPOSE_PATH)
     return files
 
 
@@ -1226,6 +1286,7 @@ def render_runtime_artifacts(config: dict, secrets: dict) -> bool:
     else:
         render_caddyfile(config)
     write_compose_env(config, secrets)
+    render_kanidm_image_overrides(config)
     identity = {
         "provider": "kanidm",
         "domain": str(kanidm["domain"]),

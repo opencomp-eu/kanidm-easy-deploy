@@ -11,11 +11,15 @@ kanidm:
   # LDAP is always enabled on the container network (ldaps://kanidm:3636).
   ldap: true
 
-# Optional portal branding (replaces Kanidm's default Ferris logo on sign-in).
+# Optional portal branding. The logo replaces Kanidm's Ferris crab everywhere:
+# sign-in, header, favicon, touch icons, and apps that have no icon of their own.
 branding:
   display_name: Example Organisation
   # Local path (relative to this repo) or https URL. Omit to use the bundled default.
+  # SVG or square PNG works best; wide logos are centred on a square canvas.
   # logo: branding/my-logo.svg
+  # Lay the logo over Kanidm's bundled crab images (default: true).
+  # replace_kanidm_images: true
   # Set OAuth2 application icons from each client's landing page favicon (default: true).
   oauth2_icons: true
   # Login background is assets/branding/background.jpg (CSS overlay; not the 256 KB logo limit).

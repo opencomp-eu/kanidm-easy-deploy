@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" role="img" aria-label="Groups">
+  <circle cx="8" cy="8" r="3.25" fill="#6c757d"/>
+  <circle cx="16.5" cy="9" r="2.75" fill="#6c757d" opacity="0.75"/>
+  <path fill="#6c757d" opacity="0.75" d="M13.6 14.2c.9-.5 1.9-.7 2.9-.7 3.3 0 5.5 2 5.5 5.3v.7h-6.4c0-2-.7-3.9-2-5.3z"/>
+  <path fill="#6c757d" d="M2 19.3c0-3.6 2.7-5.8 6-5.8s6 2.2 6 5.8v.7H2z"/>
+</svg>
